@@ -50,6 +50,7 @@ jobs:
           persist-credentials: false
 
 
+
       # ==================================================
       # 2. PREPARE BUILD
       # ==================================================
@@ -57,28 +58,80 @@ jobs:
       - name: Prepare build information
         id: prepare
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
 
-          test -f Dockerfile
-          test -f TRIVYVERSION
-          test -f GOVULNCHECKVERSION
+          trap 'echo "::error::Prepare build failed in line $LINENO."' ERR
+
+          echo "=== REPOSITORY INFORMATION ==="
+
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch:     $GITHUB_REF_NAME"
+          echo "Commit:     $GITHUB_SHA"
+
+          echo ""
+          echo "=== REQUIRED FILES ==="
+
+          for FILE in Dockerfile VERSION TRIVYVERSION GOVULNCHECKVERSION; do
+
+            if [[ ! -f "$FILE" ]]; then
+              echo "::error file=$FILE::Required file $FILE is missing."
+              exit 1
+            fi
+
+            if [[ ! -s "$FILE" ]]; then
+              echo "::error file=$FILE::Required file $FILE is empty."
+              exit 1
+            fi
+
+            echo "OK: $FILE"
+
+          done
+
+          echo ""
+          echo "=== READ VERSIONS ==="
+
+          IMAGE_VERSION="$(tr -d '\r' < VERSION)"
 
           TRIVY_VERSION="$(tr -d '[:space:]' < TRIVYVERSION)"
 
           GOVULNCHECK_VERSION="$(tr -d '[:space:]' < GOVULNCHECKVERSION)"
 
-          for version in "$TRIVY_VERSION" "$GOVULNCHECK_VERSION"; do
-            if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Ungueltige Scanner-Version: $version"
-              exit 1
-            fi
-          done
+          # Validate image version.
+
+          if [[ ! "$IMAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
+            echo "::error file=VERSION::Invalid image version: $IMAGE_VERSION"
+            exit 1
+          fi
+
+          if [[ ${#IMAGE_VERSION} -gt 128 ]]; then
+            echo "::error file=VERSION::Docker image tag exceeds 128 characters."
+            exit 1
+          fi
+
+          # Validate scanner versions.
+
+          if [[ ! "$TRIVY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=TRIVYVERSION::Invalid Trivy version: $TRIVY_VERSION"
+            exit 1
+          fi
+
+          if [[ ! "$GOVULNCHECK_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=GOVULNCHECKVERSION::Invalid govulncheck version: $GOVULNCHECK_VERSION"
+            exit 1
+          fi
+
+          echo "Image version: $IMAGE_VERSION"
+          echo "Trivy:         $TRIVY_VERSION"
+          echo "govulncheck:   $GOVULNCHECK_VERSION"
+
+          echo ""
+          echo "=== IMAGE INFORMATION ==="
 
           SOURCE_COMMIT="$(git rev-parse HEAD)"
 
-          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          # Use VERSION as the complete Docker image tag.
 
-          IMAGE_TAG="gopatched-${SHORT_SHA}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE_TAG="$IMAGE_VERSION"
 
           IMAGE_REF="${IMAGE}:${IMAGE_TAG}"
 
@@ -88,7 +141,10 @@ jobs:
 
           mkdir -p "$REPORT_DIR"
 
+          # Export variables for subsequent workflow steps.
+
           {
+            echo "IMAGE_VERSION=$IMAGE_VERSION"
             echo "TRIVY_VERSION=$TRIVY_VERSION"
             echo "GOVULNCHECK_VERSION=$GOVULNCHECK_VERSION"
             echo "SOURCE_COMMIT=$SOURCE_COMMIT"
@@ -100,19 +156,35 @@ jobs:
 
           echo "trivy_version=$TRIVY_VERSION" >> "$GITHUB_OUTPUT"
 
+          # Store build metadata in the report artifact.
+
+          {
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Branch: $GITHUB_REF_NAME"
+            echo "Commit: $SOURCE_COMMIT"
+            echo "Image-Version: $IMAGE_VERSION"
+            echo "Image: $IMAGE_REF"
+            echo "Platform: $PLATFORM"
+            echo "Trivy-Version: $TRIVY_VERSION"
+            echo "govulncheck-Version: $GOVULNCHECK_VERSION"
+            echo "GitHub-Run: $GITHUB_RUN_NUMBER"
+            echo "GitHub-Attempt: $GITHUB_RUN_ATTEMPT"
+          } > "$REPORT_DIR/build-info.txt"
+
+          # GitHub Actions Summary.
+
           {
             echo "# wg-easy - Eckert-IT Security Build"
-            echo ""
-            echo "> Experimenteller Security-Build."
-            echo "> Nicht fuer den Produktivbetrieb freigegeben."
             echo ""
             echo "| Eigenschaft | Wert |"
             echo "|---|---|"
             echo "| Repository | \`${GITHUB_REPOSITORY}\` |"
             echo "| Branch | \`${GITHUB_REF_NAME}\` |"
             echo "| Commit | \`${SOURCE_COMMIT}\` |"
+            echo "| Image-Version | \`${IMAGE_VERSION}\` |"
             echo "| Image | \`${IMAGE_REF}\` |"
             echo "| Plattform | \`${PLATFORM}\` |"
+            echo "| GitHub Build | \`${GITHUB_RUN_NUMBER}\` |"
             echo "| Trivy-Version | \`${TRIVY_VERSION}\` |"
             echo "| govulncheck-Version | \`${GOVULNCHECK_VERSION}\` |"
             echo "| Hardening A | npm und npx entfernt |"
@@ -121,11 +193,19 @@ jobs:
             echo "| govulncheck Source Scan | Aktiviert |"
             echo "| govulncheck Binary Scan | Aktiviert |"
             echo "| CVE-Sperre | Deaktiviert - Report only |"
-            echo "| Deployment | Nein |"
+            echo "| Deployment | Manuell nach Freigabe |"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
+          echo "Image:       $IMAGE_REF"
+          echo "Build image: $BUILD_REF"
+          echo "Report dir:  $REPORT_DIR"
+
           git log -1 --oneline
+
+          echo ""
+          echo "=== PREPARATION SUCCESSFUL ==="
+
 
 
       # ==================================================
