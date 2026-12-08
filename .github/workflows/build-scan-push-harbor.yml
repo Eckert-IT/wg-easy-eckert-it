@@ -1,4 +1,4 @@
-name: wg-easy - Build, Trivy, Harbor (Eckert-IT)
+name: wg-easy - Build, Go Tests, govulncheck, Trivy, Harbor
 
 # Ausschliesslich manuell starten.
 # Kein automatischer Build bei Push, PR, Tag oder Release.
@@ -17,12 +17,13 @@ env:
   HARBOR_REGISTRY: harbor.eckert-it.de
   IMAGE: harbor.eckert-it.de/eckert-it-apps/wg-easy-eckert-it
   PLATFORM: linux/amd64
+  DOCKER_BUILDKIT: "1"
 
 jobs:
 
   build-scan-push:
 
-    name: Build, Test, Trivy Scan and Harbor Push
+    name: Build, Test, Security Scan and Harbor Push
 
     if: >-
       github.repository == 'Eckert-IT/wg-easy-eckert-it'
@@ -30,7 +31,7 @@ jobs:
 
     runs-on: ubuntu-24.04
 
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     defaults:
       run:
@@ -39,7 +40,7 @@ jobs:
     steps:
 
       # ==================================================
-      # 1. QUELLCODE
+      # 1. CHECKOUT
       # ==================================================
 
       - name: Checkout repository
@@ -48,8 +49,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+
       # ==================================================
-      # 2. BUILD-INFORMATIONEN
+      # 2. PREPARE BUILD
       # ==================================================
 
       - name: Prepare build information
@@ -59,39 +61,49 @@ jobs:
 
           test -f Dockerfile
           test -f TRIVYVERSION
+          test -f GOVULNCHECKVERSION
 
           TRIVY_VERSION="$(tr -d '[:space:]' < TRIVYVERSION)"
 
-          if [[ ! "$TRIVY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Ungueltige Version in TRIVYVERSION."
-            exit 1
-          fi
+          GOVULNCHECK_VERSION="$(tr -d '[:space:]' < GOVULNCHECKVERSION)"
+
+          for version in "$TRIVY_VERSION" "$GOVULNCHECK_VERSION"; do
+            if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Ungueltige Scanner-Version: $version"
+              exit 1
+            fi
+          done
 
           SOURCE_COMMIT="$(git rev-parse HEAD)"
+
           SHORT_SHA="$(git rev-parse --short=12 HEAD)"
 
-          IMAGE_TAG="nonpm-${SHORT_SHA}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE_TAG="gopatched-${SHORT_SHA}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+
           IMAGE_REF="${IMAGE}:${IMAGE_TAG}"
 
-          REPORT_DIR="${RUNNER_TEMP}/wg-easy-trivy-reports"
+          BUILD_REF="wg-easy-build:${IMAGE_TAG}"
+
+          REPORT_DIR="${RUNNER_TEMP}/wg-easy-security-reports"
 
           mkdir -p "$REPORT_DIR"
 
           {
             echo "TRIVY_VERSION=$TRIVY_VERSION"
+            echo "GOVULNCHECK_VERSION=$GOVULNCHECK_VERSION"
             echo "SOURCE_COMMIT=$SOURCE_COMMIT"
             echo "IMAGE_TAG=$IMAGE_TAG"
             echo "IMAGE_REF=$IMAGE_REF"
+            echo "BUILD_REF=$BUILD_REF"
             echo "REPORT_DIR=$REPORT_DIR"
           } >> "$GITHUB_ENV"
 
           echo "trivy_version=$TRIVY_VERSION" >> "$GITHUB_OUTPUT"
 
           {
-            echo "# wg-easy - Eckert-IT Build"
+            echo "# wg-easy - Eckert-IT Security Build"
             echo ""
-            echo "> Security Hardening: npm und npx aus Runtime entfernt."
-            echo "> Experimenteller Build."
+            echo "> Experimenteller Security-Build."
             echo "> Nicht fuer den Produktivbetrieb freigegeben."
             echo ""
             echo "| Eigenschaft | Wert |"
@@ -102,24 +114,28 @@ jobs:
             echo "| Image | \`${IMAGE_REF}\` |"
             echo "| Plattform | \`${PLATFORM}\` |"
             echo "| Trivy-Version | \`${TRIVY_VERSION}\` |"
-            echo "| Build-Cache | Deaktiviert |"
-            echo "| CVE-Sperre | Deaktiviert - Security Testing |"
-            echo "| Hardening | npm und npx entfernen |"
+            echo "| govulncheck-Version | \`${GOVULNCHECK_VERSION}\` |"
+            echo "| Hardening A | npm und npx entfernt |"
+            echo "| Hardening B | Go-Bibliotheken aktualisiert |"
+            echo "| Go-Tests | Aktiviert |"
+            echo "| govulncheck Source Scan | Aktiviert |"
+            echo "| govulncheck Binary Scan | Aktiviert |"
+            echo "| CVE-Sperre | Deaktiviert - Report only |"
             echo "| Deployment | Nein |"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "Image: $IMAGE_REF"
-          echo "Trivy: $TRIVY_VERSION"
-          echo "Commit: $SOURCE_COMMIT"
-
           git log -1 --oneline
 
+
       # ==================================================
-      # 3. DOCKER BUILD
+      # 3. BUILD TEMPORARY BUILD-STAGE
+      #
+      # Rebuild without previous build cache.
+      # This image is never pushed to Harbor.
       # ==================================================
 
-      - name: Build hardened wg-easy image
+      - name: Build temporary Go and Web UI stage
         run: |
           set -euo pipefail
 
@@ -128,12 +144,428 @@ jobs:
             --pull \
             --no-cache \
             --progress=plain \
+            --target build \
+            --build-arg "GOVULNCHECK_VERSION=$GOVULNCHECK_VERSION" \
             --file Dockerfile \
-            --tag "$IMAGE_REF" \
-            .
+            --tag "$BUILD_REF" \
+            . 2>&1 | tee "$REPORT_DIR/build-stage.txt"
+
 
       # ==================================================
-      # 4. RUNTIME SECURITY VALIDATION
+      # 4. DOCUMENT GO BUILD INFORMATION
+      # ==================================================
+
+      - name: Collect Go build information
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --workdir /app/amneziawg-go \
+            "$BUILD_REF" \
+            -ec '
+              echo "=== GO TOOLCHAIN ==="
+              go version
+
+              echo ""
+              echo "=== SOURCE COMMIT ==="
+              git rev-parse HEAD
+
+              echo ""
+              echo "=== GO DEPENDENCIES ==="
+              go list -mod=readonly -m all
+
+              echo ""
+              echo "=== MODULE VERIFICATION ==="
+              go mod verify
+
+              echo ""
+              echo "=== AMNEZIAWG-GO BINARY ==="
+              go version -m ./amneziawg-go
+
+              echo ""
+              echo "=== GOVULNCHECK VERSION ==="
+              go version -m /usr/local/bin/govulncheck
+            ' 2>&1 | tee "$REPORT_DIR/go-build-info.txt"
+
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --workdir /app/amneziawg-go \
+            "$BUILD_REF" \
+            -ec 'cat go.mod' \
+            > "$REPORT_DIR/go.mod"
+
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --workdir /app/amneziawg-go \
+            "$BUILD_REF" \
+            -ec 'cat go.sum' \
+            > "$REPORT_DIR/go.sum"
+
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --workdir /app/amneziawg-go \
+            "$BUILD_REF" \
+            -ec 'sha256sum ./amneziawg-go' \
+            | awk '{print $1}' \
+            > "$REPORT_DIR/amneziawg-go.sha256"
+
+          EXPECTED_HASH="$(cat "$REPORT_DIR/amneziawg-go.sha256")"
+
+          if [[ ! "$EXPECTED_HASH" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "::error::Ungueltige AmneziaWG-Go-Pruefsumme."
+            exit 1
+          fi
+
+          {
+            echo "## Go Build Information"
+            echo ""
+            echo '```text'
+            cat "$REPORT_DIR/go-build-info.txt"
+            echo '```'
+            echo ""
+            echo "AmneziaWG-Go SHA256: \`${EXPECTED_HASH}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+      # ==================================================
+      # 5. RUN ORIGINAL AMNEZIAWG GO TESTS
+      #
+      # Failed tests stop the workflow.
+      # No privileged container and no production volumes.
+      # ==================================================
+
+      - name: Run AmneziaWG Go tests
+        id: go_tests
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --workdir /app/amneziawg-go \
+            "$BUILD_REF" \
+            -ec '
+              go version
+
+              go test \
+                -mod=readonly \
+                -count=1 \
+                -timeout=10m \
+                -v \
+                ./...
+            ' 2>&1 | tee "$REPORT_DIR/go-test.txt"
+
+          {
+            echo "## AmneziaWG Go Tests"
+            echo ""
+            echo "✅ Alle ausgefuehrten Go-Tests erfolgreich."
+            echo ""
+            echo '```text'
+            tail -n 40 "$REPORT_DIR/go-test.txt"
+            echo '```'
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+      # ==================================================
+      # 6. GOVULNCHECK - SOURCE CODE
+      #
+      # JSON mode reports vulnerabilities without failing
+      # solely because findings are present.
+      # Technical scanner errors still fail the workflow.
+      # ==================================================
+
+      - name: govulncheck source code scan
+        id: govuln_source
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --workdir /app/amneziawg-go \
+            --env GOFLAGS=-mod=readonly \
+            "$BUILD_REF" \
+            -ec '
+              govulncheck \
+                -mode source \
+                -format json \
+                ./...
+            ' > "$REPORT_DIR/govulncheck-source.stream.json"
+
+          test -s "$REPORT_DIR/govulncheck-source.stream.json"
+
+          jq -s -e '
+            (length > 0)
+            and (.[0].config.protocol_version != null)
+          ' "$REPORT_DIR/govulncheck-source.stream.json" > /dev/null
+
+          jq -s '.' \
+            "$REPORT_DIR/govulncheck-source.stream.json" \
+            > "$REPORT_DIR/govulncheck-source.json"
+
+          echo "govulncheck source scan completed."
+
+
+      # ==================================================
+      # 7. GOVULNCHECK - COMPILED BINARY
+      # ==================================================
+
+      - name: govulncheck compiled binary scan
+        id: govuln_binary
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --workdir /app/amneziawg-go \
+            "$BUILD_REF" \
+            -ec '
+              govulncheck \
+                -mode binary \
+                -format json \
+                ./amneziawg-go
+            ' > "$REPORT_DIR/govulncheck-binary.stream.json"
+
+          test -s "$REPORT_DIR/govulncheck-binary.stream.json"
+
+          jq -s -e '
+            (length > 0)
+            and (.[0].config.protocol_version != null)
+          ' "$REPORT_DIR/govulncheck-binary.stream.json" > /dev/null
+
+          jq -s '.' \
+            "$REPORT_DIR/govulncheck-binary.stream.json" \
+            > "$REPORT_DIR/govulncheck-binary.json"
+
+          echo "govulncheck binary scan completed."
+
+
+      # ==================================================
+      # 8. GOVULNCHECK SUMMARY
+      # ==================================================
+
+      - name: Generate govulncheck summary
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          report_dir = Path(os.environ["REPORT_DIR"])
+
+          def clean(value):
+              return (
+                  str(value or "-")
+                  .replace("&", "&amp;")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace("|", "&#124;")
+                  .replace("\n", " ")
+                  .replace("\r", " ")
+              )
+
+          lines = [
+              "## govulncheck Security Scan",
+              "",
+              "**Modus:** Report only",
+              "",
+              "Modul-, Paket- und Symbol-Findings werden unterschieden.",
+              "Jede Go-Vulnerability-ID wird pro Scan nur einmal",
+              "mit ihrer hoechsten erkannten Analyseebene gezaehlt.",
+              "",
+          ]
+
+          levels = {
+              1: "Modul",
+              2: "Paket",
+              3: "Symbol",
+          }
+
+          for mode in ("source", "binary"):
+
+              messages = json.loads(
+                  (report_dir / f"govulncheck-{mode}.json").read_text(
+                      encoding="utf-8"
+                  )
+              )
+
+              config = next(
+                  (
+                      m["config"]
+                      for m in messages
+                      if "config" in m
+                  ),
+                  {}
+              )
+
+              osv = {
+                  m["osv"]["id"]: m["osv"]
+                  for m in messages
+                  if isinstance(m.get("osv"), dict)
+                  and m["osv"].get("id")
+              }
+
+              findings = {}
+
+              for message in messages:
+
+                  finding = message.get("finding")
+
+                  if not finding:
+                      continue
+
+                  vuln_id = finding.get("osv", "")
+
+                  if not vuln_id:
+                      continue
+
+                  trace = finding.get("trace") or []
+
+                  frame = trace[0] if trace else {}
+
+                  if frame.get("function"):
+                      level = 3
+                  elif frame.get("package"):
+                      level = 2
+                  else:
+                      level = 1
+
+                  current = findings.get(vuln_id)
+
+                  if current is None or level > current["level"]:
+
+                      findings[vuln_id] = {
+                          "level": level,
+                          "module": frame.get("module", ""),
+                          "version": frame.get("version", ""),
+                          "package": frame.get("package", ""),
+                          "function": ".".join(
+                              x for x in [
+                                  frame.get("receiver", ""),
+                                  frame.get("function", "")
+                              ] if x
+                          ),
+                          "fixed": finding.get("fixed_version", ""),
+                      }
+
+              counts = Counter(
+                  x["level"] for x in findings.values()
+              )
+
+              lines.extend([
+                  f"### govulncheck - {mode}",
+                  "",
+                  "| Eigenschaft | Wert |",
+                  "|---|---|",
+                  f"| Scanner | {clean(config.get('scanner_name'))} |",
+                  f"| Scanner-Version | {clean(config.get('scanner_version'))} |",
+                  f"| Go-Version | {clean(config.get('go_version'))} |",
+                  f"| Datenbank | {clean(config.get('db'))} |",
+                  f"| Datenbankstand | {clean(config.get('db_last_modified'))} |",
+                  f"| Vulnerability-IDs insgesamt | **{len(findings)}** |",
+                  f"| Nur Modul-Ebene | {counts[1]} |",
+                  f"| Paket-Ebene | {counts[2]} |",
+                  f"| Symbol-Ebene | {counts[3]} |",
+                  "",
+                  "| Go-ID | CVE / Aliases | Ebene | Modul | Installiert | Fix-Version | Funktion |",
+                  "|---|---|---|---|---|---|---|",
+              ])
+
+              if not findings:
+
+                  lines.append(
+                      "| Keine Findings | - | - | - | - | - | - |"
+                  )
+
+              for vuln_id, item in sorted(
+                  findings.items(),
+                  key=lambda entry: (-entry[1]["level"], entry[0])
+              ):
+
+                  aliases = ", ".join(
+                      osv.get(vuln_id, {}).get("aliases", []) or []
+                  )
+
+                  lines.append(
+                      f"| [{clean(vuln_id)}]"
+                      f"(https://pkg.go.dev/vuln/{vuln_id}) "
+                      f"| {clean(aliases)} "
+                      f"| {levels[item['level']]} "
+                      f"| {clean(item['module'])} "
+                      f"| {clean(item['version'])} "
+                      f"| {clean(item['fixed'])} "
+                      f"| {clean(item['function'])} |"
+                  )
+
+              lines.append("")
+
+          lines.extend([
+              "### Bewertung",
+              "",
+              "- Source-Symbol-Findings weisen auf statisch "
+              "erkannte Aufrufpfade hin.",
+              "- Binary-Symbol-Findings bedeuten, dass ein "
+              "betroffenes Symbol in der Binaerdatei erkannt wurde.",
+              "- Modul-Findings allein belegen keine Ausnutzbarkeit.",
+              "- Vollstaendige Details und Aufrufpfade befinden "
+              "sich in den JSON-Reports.",
+              "",
+          ])
+
+          summary = "\n".join(lines)
+
+          (report_dir / "govulncheck-summary.md").write_text(
+              summary,
+              encoding="utf-8"
+          )
+
+          if len(summary.encode("utf-8")) > 900000:
+              summary = (
+                  "## govulncheck Security Scan\n\n"
+                  "Siehe vollstaendiges Artifact "
+                  "govulncheck-summary.md.\n"
+              )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+              output.write(summary + "\n")
+          PY
+
+
+      # ==================================================
+      # 9. BUILD FINAL RUNTIME IMAGE
+      #
+      # Reuse the freshly built and tested build-stage
+      # from this job.
+      #
+      # The binary checksum is verified afterwards.
+      # ==================================================
+
+      - name: Build hardened runtime image
+        run: |
+          set -euo pipefail
+
+          docker build \
+            --platform "$PLATFORM" \
+            --progress=plain \
+            --build-arg "GOVULNCHECK_VERSION=$GOVULNCHECK_VERSION" \
+            --file Dockerfile \
+            --tag "$IMAGE_REF" \
+            . 2>&1 | tee "$REPORT_DIR/runtime-build.txt"
+
+          docker image inspect "$IMAGE_REF" \
+            > "$REPORT_DIR/image-inspect.json"
+
+
+      # ==================================================
+      # 10. VALIDATE FINAL RUNTIME
       # ==================================================
 
       - name: Validate hardened runtime
@@ -152,31 +584,24 @@ jobs:
               node --version
 
               echo ""
-              echo "=== NPM ==="
+              echo "=== REMOVED BUILD TOOLS ==="
 
-              if command -v npm >/dev/null 2>&1; then
-                echo "ERROR: npm is still installed."
-                exit 1
-              fi
+              for tool in npm npx go govulncheck; do
+
+                if command -v "$tool" >/dev/null 2>&1; then
+                  echo "ERROR: $tool must not be installed."
+                  exit 1
+                fi
+
+                echo "OK: $tool is not installed."
+
+              done
 
               test ! -e /usr/local/lib/node_modules/npm
               test ! -e /usr/local/bin/npm
               test ! -L /usr/local/bin/npm
-
-              echo "OK: npm is not installed."
-
-              echo ""
-              echo "=== NPX ==="
-
-              if command -v npx >/dev/null 2>&1; then
-                echo "ERROR: npx is still installed."
-                exit 1
-              fi
-
               test ! -e /usr/local/bin/npx
               test ! -L /usr/local/bin/npx
-
-              echo "OK: npx is not installed."
 
               echo ""
               echo "=== APPLICATION ==="
@@ -187,7 +612,7 @@ jobs:
               echo "OK: Application entry point."
 
               echo ""
-              echo "=== CLI ==="
+              echo "=== ADMINISTRATIVE CLI ==="
 
               test -f /app/server/cli.mjs
               node --check /app/server/cli.mjs
@@ -211,6 +636,8 @@ jobs:
               command -v awg-quick
               command -v amneziawg-go
 
+              test -x /usr/bin/amneziawg-go
+
               echo "OK: AmneziaWG tools."
 
               echo ""
@@ -228,57 +655,51 @@ jobs:
 
             ' 2>&1 | tee "$REPORT_DIR/runtime-validation.txt"
 
+          ACTUAL_HASH="$(
+            docker run --rm \
+              --network none \
+              --entrypoint /bin/sh \
+              "$IMAGE_REF" \
+              -ec 'sha256sum /usr/bin/amneziawg-go' \
+              | awk '{print $1}'
+          )"
+
+          EXPECTED_HASH="$(cat "$REPORT_DIR/amneziawg-go.sha256")"
+
+          if [[ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]]; then
+
+            echo "::error::AmneziaWG-Go differs from the tested binary."
+            exit 1
+
+          fi
+
+          echo "$ACTUAL_HASH" \
+            > "$REPORT_DIR/amneziawg-go-runtime.sha256"
+
           {
             echo "## Runtime Security Validation"
             echo ""
             echo "| Component | Status |"
             echo "|---|---|"
             echo "| Node.js | ✅ OK |"
-            echo "| npm | ✅ Successfully removed |"
-            echo "| npx | ✅ Successfully removed |"
+            echo "| npm | ✅ Removed |"
+            echo "| npx | ✅ Removed |"
+            echo "| Go compiler | ✅ Not installed |"
+            echo "| govulncheck | ✅ Not installed |"
             echo "| Application entry point | ✅ Syntax OK |"
             echo "| Administrative CLI | ✅ Syntax OK |"
             echo "| WireGuard tools | ✅ Present |"
             echo "| AmneziaWG tools | ✅ Present |"
             echo "| Firewall tools | ✅ Present |"
+            echo "| Tested Go binary checksum | ✅ Identical |"
             echo ""
-            echo "**Runtime validation successful.**"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # ==================================================
-      # 5. IMAGE-INFORMATIONEN
-      # ==================================================
-
-      - name: Inspect built image
-        run: |
-          set -euo pipefail
-
-          docker image inspect "$IMAGE_REF" \
-            > "$REPORT_DIR/image-inspect.json"
-
-          docker image ls "$IMAGE_REF"
-
-          IMAGE_ID="$(docker image inspect "$IMAGE_REF" \
-            --format '{{.Id}}')"
-
-          IMAGE_SIZE="$(docker image inspect "$IMAGE_REF" \
-            --format '{{.Size}}')"
-
-          {
-            echo "## Docker Build"
-            echo ""
-            echo "| Eigenschaft | Wert |"
-            echo "|---|---|"
-            echo "| Build | ✅ Erfolgreich |"
-            echo "| Runtime Validation | ✅ Erfolgreich |"
-            echo "| Image-ID | \`${IMAGE_ID}\` |"
-            echo "| Image-Groesse | $(numfmt --to=iec-i --suffix=B "$IMAGE_SIZE") |"
+            echo "SHA256: \`${ACTUAL_HASH}\`"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
+
       # ==================================================
-      # 6. TRIVY INSTALLIEREN
+      # 11. INSTALL TRIVY
       # ==================================================
 
       - name: Install Trivy
@@ -293,32 +714,31 @@ jobs:
 
           trivy --version
 
-          INSTALLED_VERSION="$(trivy --version \
-            | awk '$1 == "Version:" {print $2; exit}')"
+          INSTALLED_VERSION="$(
+            trivy --version \
+              | awk '$1 == "Version:" {print $2; exit}'
+          )"
 
           if [[ "$INSTALLED_VERSION" != "${TRIVY_VERSION#v}" ]]; then
+
             echo "::error::Installierte Trivy-Version stimmt nicht ueberein."
             exit 1
+
           fi
 
-          echo "Trivy-Version erfolgreich geprueft."
 
       # ==================================================
-      # 7. TRIVY SCAN
+      # 12. TRIVY SCAN
       # ==================================================
 
       - name: Scan image with Trivy
-        id: scan
+        id: trivy_scan
         env:
           TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
         run: |
           set -euo pipefail
 
           cd "$RUNNER_TEMP"
-
-          # Vollstaendiger Schwachstellen-Scan.
-          # CVEs verhindern den Harbor-Push nicht.
-          # Technische Fehler verhindern den Harbor-Push.
 
           trivy image \
             --image-src docker \
@@ -332,8 +752,6 @@ jobs:
             --output "$REPORT_DIR/trivy-report.json" \
             "$IMAGE_REF"
 
-          # JSON-Report validieren.
-
           test -s "$REPORT_DIR/trivy-report.json"
 
           jq -e '
@@ -341,12 +759,7 @@ jobs:
             and (.Results | type == "array")
           ' "$REPORT_DIR/trivy-report.json" > /dev/null
 
-          # Scanner- und Datenbankversion dokumentieren.
-
           trivy --version > "$REPORT_DIR/trivy-version.txt"
-
-          # TXT-Report aus demselben Scan erzeugen.
-          # --ignore-unfixed ist bei trivy convert unzulaessig.
 
           trivy convert \
             --scanners vuln \
@@ -361,11 +774,12 @@ jobs:
 
           cat "$REPORT_DIR/trivy-report.txt"
 
+
       # ==================================================
-      # 8. AUSFUEHRLICHE CVE-SUMMARY
+      # 13. TRIVY SUMMARY
       # ==================================================
 
-      - name: Generate vulnerability summary
+      - name: Generate Trivy vulnerability summary
         run: |
           set -euo pipefail
 
@@ -395,6 +809,25 @@ jobs:
               severity: index
               for index, severity in enumerate(severities)
           }
+
+          icons = {
+              "CRITICAL": "🔴",
+              "HIGH": "🟠",
+              "MEDIUM": "🟡",
+              "LOW": "🔵",
+              "UNKNOWN": "⚪",
+          }
+
+          def clean(value):
+              return (
+                  str(value or "-")
+                  .replace("&", "&amp;")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace("|", "&#124;")
+                  .replace("\r", " ")
+                  .replace("\n", " ")
+              )
 
           rows = []
 
@@ -453,31 +886,14 @@ jobs:
               for r in rows
           )
 
-          icons = {
-              "CRITICAL": "🔴",
-              "HIGH": "🟠",
-              "MEDIUM": "🟡",
-              "LOW": "🔵",
-              "UNKNOWN": "⚪",
-          }
-
-          def clean(value):
-              return (
-                  str(value or "-")
-                  .replace("&", "&amp;")
-                  .replace("<", "&lt;")
-                  .replace(">", "&gt;")
-                  .replace("|", "&#124;")
-                  .replace("\r", " ")
-                  .replace("\n", " ")
-              )
-
           lines = [
               "## Trivy Vulnerability Scan",
               "",
               "**Modus:** Security Testing / Report only",
               "",
-              "**Hardening:** npm und npx aus Runtime entfernt.",
+              "**Hardening A:** npm und npx entfernt.",
+              "",
+              "**Hardening B:** Go-Bibliotheken aktualisiert.",
               "",
               "Schwachstellen verhindern den Harbor-Push nicht.",
               "",
@@ -517,10 +933,6 @@ jobs:
           if not by_type:
               lines.append("| Keine Findings | 0 |")
 
-          # ==============================================
-          # FINDINGS NACH PAKET
-          # ==============================================
-
           lines.extend([
               "",
               "## Findings nach Paket",
@@ -541,10 +953,12 @@ jobs:
               )
 
           if not by_package:
+
               lines.append("| - | Keine Findings | - | 0 |")
 
+
           # ==============================================
-          # VERGLEICH MIT DEM BASELINE-BUILD
+          # HISTORICAL BUILD COMPARISON
           # ==============================================
 
           baseline = {
@@ -555,29 +969,40 @@ jobs:
               "UNKNOWN": 2,
           }
 
-          baseline_total = sum(baseline.values())
-          current_total = len(rows)
+          nonpm = {
+              "CRITICAL": 0,
+              "HIGH": 17,
+              "MEDIUM": 18,
+              "LOW": 0,
+              "UNKNOWN": 2,
+          }
 
-          reduction = baseline_total - current_total
-          reduction_percent = reduction / baseline_total * 100
+          baseline_total = sum(baseline.values())
+
+          nonpm_total = sum(nonpm.values())
+
+          current_total = len(rows)
 
           lines.extend([
               "",
-              "## Vergleich mit dem Baseline-Build",
+              "## Vergleich der Security-Builds",
               "",
               "Baseline: `baseline-185c19928f20-2-1`",
               "",
-              "| Severity | Baseline | Aktuell | Veraenderung |",
-              "|---|---:|---:|---:|",
+              "Massnahme A: `nonpm-a1d3921addc6-5-1`",
+              "",
+              "| Severity | Baseline | Ohne npm | Aktuell | Delta zu ohne npm |",
+              "|---|---:|---:|---:|---:|",
           ])
 
           for severity in severities:
 
-              difference = total[severity] - baseline[severity]
+              difference = total[severity] - nonpm[severity]
 
               lines.append(
                   f"| {icons[severity]} {severity} "
                   f"| {baseline[severity]} "
+                  f"| {nonpm[severity]} "
                   f"| {total[severity]} "
                   f"| {difference:+d} |"
               )
@@ -585,20 +1010,26 @@ jobs:
           lines.extend([
               f"| **TOTAL** "
               f"| **{baseline_total}** "
+              f"| **{nonpm_total}** "
               f"| **{current_total}** "
-              f"| **{current_total - baseline_total:+d}** |",
+              f"| **{current_total - nonpm_total:+d}** |",
               "",
-              f"**Reduktion der Findings:** {reduction}",
+              "| Vergleich | Reduktion der Findings |",
+              "|---|---:|",
+              f"| Gegenueber Baseline | "
+              f"{(baseline_total-current_total)/baseline_total*100:.2f} % |",
+              f"| Gegenueber ohne npm | "
+              f"{(nonpm_total-current_total)/nonpm_total*100:.2f} % |",
               "",
-              f"**Reduktion in Prozent:** {reduction_percent:.2f} %",
-              "",
-              "Hinweis: Abweichende Paketversionen und CVE-Datenbankstaende",
-              "koennen das Vergleichsergebnis beeinflussen.",
+              "Historische Referenzwerte; unterschiedliche "
+              "Datenbankstaende und Paketversionen koennen "
+              "das Ergebnis beeinflussen.",
               "",
           ])
 
+
           # ==============================================
-          # AUSFUEHRLICHE CVE-TABELLE
+          # DETAILED CVE TABLE
           # ==============================================
 
           lines.extend([
@@ -644,54 +1075,57 @@ jobs:
                   f"| {clean(row['title'])} |"
               )
 
+
           # ==============================================
-          # ERGEBNIS
+          # FINAL RESULT
           # ==============================================
 
           lines.extend([
               "",
-              "## Ergebnis",
+              "## Security Build Result",
               "",
               f"- Findings insgesamt: **{len(rows)}**",
               f"- Findings mit Fix-Version: **{sum(fixable.values())}**",
               f"- Node-Package-Findings: **{by_type['node-pkg']}**",
               f"- Go-Binary-Findings: **{by_type['gobinary']}**",
               f"- Alpine-Findings: **{by_type['alpine']}**",
+              "- Go-Tests erfolgreich.",
+              "- govulncheck Source Scan abgeschlossen.",
+              "- govulncheck Binary Scan abgeschlossen.",
               "- Runtime Validation erfolgreich.",
-              "- npm und npx wurden aus dem Runtime-Dateisystem entfernt.",
-              "- Vollstaendige Reports stehen als GitHub Artifact bereit.",
-              "- Dieses Image ist ausschliesslich ein Test-Build.",
+              "- Pruefsumme der getesteten Go-Binaerdatei identisch.",
+              "- Vollstaendige Reports stehen als Artifact bereit.",
+              "- Kein produktives Deployment.",
               "",
           ])
 
-          if by_type["node-pkg"] == 0:
+          if len(rows) == 0:
 
-              lines.append(
-                  "**✅ Keine Node-Package-Findings vorhanden.**"
-              )
+              lines.extend([
+                  "**✅ Trivy meldet keine Schwachstellen.**",
+                  "",
+                  "Dies ist kein Nachweis absoluter Schwachstellenfreiheit.",
+                  "",
+              ])
 
           else:
 
               lines.append(
-                  "**⚠️ Node-Package-Findings weiterhin vorhanden.**"
+                  "**⚠️ Trivy meldet weiterhin Schwachstellen.**"
               )
 
           summary = "\n".join(lines)
-
-          # Vollstaendige Markdown-Datei als Artifact.
 
           (report_dir / "trivy-summary.md").write_text(
               summary,
               encoding="utf-8"
           )
 
-          # GitHub erlaubt maximal 1 MiB pro Step Summary.
-          # Bei sehr grossen Reports nur die Uebersicht anzeigen.
-
           if len(summary.encode("utf-8")) > 900000:
 
               summary = summary.split(
-                  "## Detaillierte CVE-Tabelle", 1
+                  "## Detaillierte CVE-Tabelle",
+                  1
               )[0]
 
               summary += (
@@ -704,8 +1138,8 @@ jobs:
               summary = (
                   "## Trivy Vulnerability Scan\n\n"
                   f"Findings insgesamt: **{len(rows)}**\n\n"
-                  f"Findings mit Fix-Version: **{sum(fixable.values())}**\n\n"
-                  "Vollstaendiger Bericht im Artifact trivy-summary.md.\n"
+                  "Vollstaendiger Bericht im Artifact "
+                  "trivy-summary.md.\n"
               )
 
           with open(
@@ -718,21 +1152,25 @@ jobs:
 
           PY
 
+
       # ==================================================
-      # 9. REPORTS ALS ARTIFACT
+      # 14. UPLOAD ALL SECURITY REPORTS
+      #
+      # Reports are also uploaded if previous steps fail.
       # ==================================================
 
-      - name: Upload Trivy reports
+      - name: Upload security reports
         if: ${{ always() && steps.prepare.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: wg-easy-trivy-${{ env.IMAGE_TAG }}
+          name: wg-easy-security-${{ env.IMAGE_TAG }}
           path: ${{ env.REPORT_DIR }}/
           if-no-files-found: warn
           retention-days: 30
 
+
       # ==================================================
-      # 10. HARBOR LOGIN
+      # 15. HARBOR LOGIN
       # ==================================================
 
       - name: Login to Harbor
@@ -754,8 +1192,11 @@ jobs:
               --username "$HARBOR_USERNAME" \
               --password-stdin
 
+
       # ==================================================
-      # 11. PUSH NACH HARBOR
+      # 16. PUSH FINAL RUNTIME IMAGE
+      #
+      # The temporary build-stage is never published.
       # ==================================================
 
       - name: Push image to Harbor
@@ -764,14 +1205,16 @@ jobs:
 
           docker push "$IMAGE_REF"
 
-          IMAGE_DIGEST="$(docker image inspect "$IMAGE_REF" \
-            --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-            | awk -v prefix="${IMAGE}@" '
-                index($0, prefix) == 1 && !found {
-                  print
-                  found = 1
-                }
-              ')"
+          IMAGE_DIGEST="$(
+            docker image inspect "$IMAGE_REF" \
+              --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+              | awk -v prefix="${IMAGE}@" '
+                  index($0, prefix) == 1 && !found {
+                    print
+                    found = 1
+                  }
+                '
+          )"
 
           if [[ -z "$IMAGE_DIGEST" ]]; then
 
@@ -790,16 +1233,23 @@ jobs:
             echo "| Tag | \`${IMAGE_TAG}\` |"
             echo "| Digest | \`${IMAGE_DIGEST}\` |"
             echo "| Push | ✅ Erfolgreich |"
+            echo "| Build-Stage veroeffentlicht | Nein |"
             echo "| Deployment | Nicht durchgefuehrt |"
             echo ""
             echo "[Harbor oeffnen](https://harbor.eckert-it.de)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+
       # ==================================================
-      # 12. CLEANUP
+      # 17. CLEANUP
       # ==================================================
 
       - name: Logout from Harbor
         if: always()
         run: |
           docker logout "$HARBOR_REGISTRY" || true
+
+      - name: Remove temporary build image
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: |
+          docker image rm "$BUILD_REF" || true
