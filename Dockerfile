@@ -92,5 +92,24 @@ ENV DISABLE_IPV6=false
 
 LABEL org.opencontainers.image.source=https://github.com/wg-easy/wg-easy
 
+
+# ==================================================
+# Eckert-IT - Runtime Security Hardening
+# Remove npm and npx from the final runtime image.
+# Node.js and application dependencies remain installed.
+# ==================================================
+
+RUN set -eux; \
+    test -d /usr/local/lib/node_modules/npm; \
+    rm -rf /usr/local/lib/node_modules/npm; \
+    rm -f /usr/local/bin/npm /usr/local/bin/npx; \
+    test ! -e /usr/local/lib/node_modules/npm; \
+    ! command -v npm; \
+    ! command -v npx; \
+    node --version
+
+
 # Run Web UI
 CMD ["/usr/bin/dumb-init", "iptables-backend", "node", "server/index.mjs"]
+
+
