@@ -1,4 +1,4 @@
-name: wg-easy - Build, Trivy, Harbor (Baseline)
+name: wg-easy - Build, Trivy, Harbor (Eckert-IT)
 
 # Ausschliesslich manuell starten.
 # Kein automatischer Build bei Push, PR, Tag oder Release.
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: wg-easy-baseline-${{ github.ref }}
+  group: wg-easy-eckert-it-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -22,11 +22,11 @@ jobs:
 
   build-scan-push:
 
-    name: Build, Trivy Scan and Harbor Push
+    name: Build, Test, Trivy Scan and Harbor Push
 
     if: >-
       github.repository == 'Eckert-IT/wg-easy-eckert-it'
-      && github.ref == 'refs/heads/master'
+      && github.ref == 'refs/heads/eckert-it'
 
     runs-on: ubuntu-24.04
 
@@ -70,7 +70,7 @@ jobs:
           SOURCE_COMMIT="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short=12 HEAD)"
 
-          IMAGE_TAG="baseline-${SHORT_SHA}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE_TAG="nonpm-${SHORT_SHA}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           IMAGE_REF="${IMAGE}:${IMAGE_TAG}"
 
           REPORT_DIR="${RUNNER_TEMP}/wg-easy-trivy-reports"
@@ -88,9 +88,10 @@ jobs:
           echo "trivy_version=$TRIVY_VERSION" >> "$GITHUB_OUTPUT"
 
           {
-            echo "# wg-easy - Baseline Build"
+            echo "# wg-easy - Eckert-IT Build"
             echo ""
-            echo "> Vergleichsbuild ohne eigene Sicherheitsanpassungen."
+            echo "> Security Hardening: npm und npx aus Runtime entfernt."
+            echo "> Experimenteller Build."
             echo "> Nicht fuer den Produktivbetrieb freigegeben."
             echo ""
             echo "| Eigenschaft | Wert |"
@@ -102,7 +103,8 @@ jobs:
             echo "| Plattform | \`${PLATFORM}\` |"
             echo "| Trivy-Version | \`${TRIVY_VERSION}\` |"
             echo "| Build-Cache | Deaktiviert |"
-            echo "| CVE-Sperre | Deaktiviert - Baseline |"
+            echo "| CVE-Sperre | Deaktiviert - Security Testing |"
+            echo "| Hardening | npm und npx entfernen |"
             echo "| Deployment | Nein |"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
@@ -117,7 +119,7 @@ jobs:
       # 3. DOCKER BUILD
       # ==================================================
 
-      - name: Build original wg-easy image
+      - name: Build hardened wg-easy image
         run: |
           set -euo pipefail
 
@@ -130,6 +132,124 @@ jobs:
             --tag "$IMAGE_REF" \
             .
 
+      # ==================================================
+      # 4. RUNTIME SECURITY VALIDATION
+      # ==================================================
+
+      - name: Validate hardened runtime
+        id: runtime_validation
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --network none \
+            --entrypoint /bin/sh \
+            "$IMAGE_REF" \
+            -ec '
+              echo "=== NODE.JS ==="
+
+              command -v node
+              node --version
+
+              echo ""
+              echo "=== NPM ==="
+
+              if command -v npm >/dev/null 2>&1; then
+                echo "ERROR: npm is still installed."
+                exit 1
+              fi
+
+              test ! -e /usr/local/lib/node_modules/npm
+              test ! -e /usr/local/bin/npm
+              test ! -L /usr/local/bin/npm
+
+              echo "OK: npm is not installed."
+
+              echo ""
+              echo "=== NPX ==="
+
+              if command -v npx >/dev/null 2>&1; then
+                echo "ERROR: npx is still installed."
+                exit 1
+              fi
+
+              test ! -e /usr/local/bin/npx
+              test ! -L /usr/local/bin/npx
+
+              echo "OK: npx is not installed."
+
+              echo ""
+              echo "=== APPLICATION ==="
+
+              test -f /app/server/index.mjs
+              node --check /app/server/index.mjs
+
+              echo "OK: Application entry point."
+
+              echo ""
+              echo "=== CLI ==="
+
+              test -f /app/server/cli.mjs
+              node --check /app/server/cli.mjs
+              command -v cli
+
+              echo "OK: Administrative CLI."
+
+              echo ""
+              echo "=== WIREGUARD ==="
+
+              command -v wg
+              command -v wg-quick
+              wg --version
+
+              echo "OK: WireGuard tools."
+
+              echo ""
+              echo "=== AMNEZIAWG ==="
+
+              command -v awg
+              command -v awg-quick
+              command -v amneziawg-go
+
+              echo "OK: AmneziaWG tools."
+
+              echo ""
+              echo "=== FIREWALL ==="
+
+              command -v iptables
+              command -v ip6tables
+              command -v nft
+              command -v iptables-backend
+
+              echo "OK: Firewall tools."
+
+              echo ""
+              echo "=== VALIDATION SUCCESSFUL ==="
+
+            ' 2>&1 | tee "$REPORT_DIR/runtime-validation.txt"
+
+          {
+            echo "## Runtime Security Validation"
+            echo ""
+            echo "| Component | Status |"
+            echo "|---|---|"
+            echo "| Node.js | ✅ OK |"
+            echo "| npm | ✅ Successfully removed |"
+            echo "| npx | ✅ Successfully removed |"
+            echo "| Application entry point | ✅ Syntax OK |"
+            echo "| Administrative CLI | ✅ Syntax OK |"
+            echo "| WireGuard tools | ✅ Present |"
+            echo "| AmneziaWG tools | ✅ Present |"
+            echo "| Firewall tools | ✅ Present |"
+            echo ""
+            echo "**Runtime validation successful.**"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ==================================================
+      # 5. IMAGE-INFORMATIONEN
+      # ==================================================
+
       - name: Inspect built image
         run: |
           set -euo pipefail
@@ -139,22 +259,26 @@ jobs:
 
           docker image ls "$IMAGE_REF"
 
-          IMAGE_ID="$(docker image inspect "$IMAGE_REF" --format '{{.Id}}')"
-          IMAGE_SIZE="$(docker image inspect "$IMAGE_REF" --format '{{.Size}}')"
+          IMAGE_ID="$(docker image inspect "$IMAGE_REF" \
+            --format '{{.Id}}')"
+
+          IMAGE_SIZE="$(docker image inspect "$IMAGE_REF" \
+            --format '{{.Size}}')"
 
           {
             echo "## Docker Build"
             echo ""
             echo "| Eigenschaft | Wert |"
             echo "|---|---|"
-            echo "| Build | Erfolgreich |"
+            echo "| Build | ✅ Erfolgreich |"
+            echo "| Runtime Validation | ✅ Erfolgreich |"
             echo "| Image-ID | \`${IMAGE_ID}\` |"
             echo "| Image-Groesse | $(numfmt --to=iec-i --suffix=B "$IMAGE_SIZE") |"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ==================================================
-      # 4. TRIVY INSTALLIEREN
+      # 6. TRIVY INSTALLIEREN
       # ==================================================
 
       - name: Install Trivy
@@ -169,16 +293,18 @@ jobs:
 
           trivy --version
 
-          INSTALLED_VERSION="$(trivy --version | awk '$1 == "Version:" {print $2; exit}')"
+          INSTALLED_VERSION="$(trivy --version \
+            | awk '$1 == "Version:" {print $2; exit}')"
 
           if [[ "$INSTALLED_VERSION" != "${TRIVY_VERSION#v}" ]]; then
             echo "::error::Installierte Trivy-Version stimmt nicht ueberein."
             exit 1
           fi
 
+          echo "Trivy-Version erfolgreich geprueft."
 
       # ==================================================
-      # 5. TRIVY SCAN
+      # 7. TRIVY SCAN
       # ==================================================
 
       - name: Scan image with Trivy
@@ -192,6 +318,7 @@ jobs:
 
           # Vollstaendiger Schwachstellen-Scan.
           # CVEs verhindern den Harbor-Push nicht.
+          # Technische Fehler verhindern den Harbor-Push.
 
           trivy image \
             --image-src docker \
@@ -219,7 +346,7 @@ jobs:
           trivy --version > "$REPORT_DIR/trivy-version.txt"
 
           # TXT-Report aus demselben Scan erzeugen.
-          # Nur von trivy convert unterstuetzte Parameter.
+          # --ignore-unfixed ist bei trivy convert unzulaessig.
 
           trivy convert \
             --scanners vuln \
@@ -230,11 +357,12 @@ jobs:
             --output "$REPORT_DIR/trivy-report.txt" \
             "$REPORT_DIR/trivy-report.json"
 
+          test -s "$REPORT_DIR/trivy-report.txt"
+
           cat "$REPORT_DIR/trivy-report.txt"
 
-
       # ==================================================
-      # 6. AUSFUEHRLICHE CVE-SUMMARY
+      # 8. AUSFUEHRLICHE CVE-SUMMARY
       # ==================================================
 
       - name: Generate vulnerability summary
@@ -248,6 +376,7 @@ jobs:
           from pathlib import Path
 
           report_dir = Path(os.environ["REPORT_DIR"])
+
           report = json.loads(
               (report_dir / "trivy-report.json").read_text(
                   encoding="utf-8"
@@ -276,7 +405,9 @@ jobs:
 
               for vuln in result.get("Vulnerabilities", []) or []:
 
-                  severity = vuln.get("Severity", "UNKNOWN").upper()
+                  severity = (
+                      vuln.get("Severity") or "UNKNOWN"
+                  ).upper()
 
                   if severity not in severities:
                       severity = "UNKNOWN"
@@ -303,7 +434,9 @@ jobs:
               )
           )
 
-          total = Counter(r["severity"] for r in rows)
+          total = Counter(
+              r["severity"] for r in rows
+          )
 
           fixable = Counter(
               r["severity"]
@@ -311,7 +444,14 @@ jobs:
               if r["fixed"].strip()
           )
 
-          by_type = Counter(r["type"] for r in rows)
+          by_type = Counter(
+              r["type"] for r in rows
+          )
+
+          by_package = Counter(
+              (r["type"], r["package"], r["installed"])
+              for r in rows
+          )
 
           icons = {
               "CRITICAL": "🔴",
@@ -335,7 +475,9 @@ jobs:
           lines = [
               "## Trivy Vulnerability Scan",
               "",
-              "**Modus:** Baseline / Report only",
+              "**Modus:** Security Testing / Report only",
+              "",
+              "**Hardening:** npm und npx aus Runtime entfernt.",
               "",
               "Schwachstellen verhindern den Harbor-Push nicht.",
               "",
@@ -344,6 +486,7 @@ jobs:
           ]
 
           for severity in severities:
+
               lines.append(
                   f"| {icons[severity]} {severity} "
                   f"| {total[severity]} "
@@ -366,12 +509,99 @@ jobs:
           ])
 
           for package_type, count in by_type.most_common():
+
               lines.append(
                   f"| {clean(package_type)} | {count} |"
               )
 
+          if not by_type:
+              lines.append("| Keine Findings | 0 |")
+
+          # ==============================================
+          # FINDINGS NACH PAKET
+          # ==============================================
+
           lines.extend([
               "",
+              "## Findings nach Paket",
+              "",
+              "| Pakettyp | Paket | Installierte Version | Findings |",
+              "|---|---|---|---:|",
+          ])
+
+          for package, count in by_package.most_common():
+
+              package_type, name, installed = package
+
+              lines.append(
+                  f"| {clean(package_type)} "
+                  f"| {clean(name)} "
+                  f"| {clean(installed)} "
+                  f"| {count} |"
+              )
+
+          if not by_package:
+              lines.append("| - | Keine Findings | - | 0 |")
+
+          # ==============================================
+          # VERGLEICH MIT DEM BASELINE-BUILD
+          # ==============================================
+
+          baseline = {
+              "CRITICAL": 0,
+              "HIGH": 37,
+              "MEDIUM": 24,
+              "LOW": 0,
+              "UNKNOWN": 2,
+          }
+
+          baseline_total = sum(baseline.values())
+          current_total = len(rows)
+
+          reduction = baseline_total - current_total
+          reduction_percent = reduction / baseline_total * 100
+
+          lines.extend([
+              "",
+              "## Vergleich mit dem Baseline-Build",
+              "",
+              "Baseline: `baseline-185c19928f20-2-1`",
+              "",
+              "| Severity | Baseline | Aktuell | Veraenderung |",
+              "|---|---:|---:|---:|",
+          ])
+
+          for severity in severities:
+
+              difference = total[severity] - baseline[severity]
+
+              lines.append(
+                  f"| {icons[severity]} {severity} "
+                  f"| {baseline[severity]} "
+                  f"| {total[severity]} "
+                  f"| {difference:+d} |"
+              )
+
+          lines.extend([
+              f"| **TOTAL** "
+              f"| **{baseline_total}** "
+              f"| **{current_total}** "
+              f"| **{current_total - baseline_total:+d}** |",
+              "",
+              f"**Reduktion der Findings:** {reduction}",
+              "",
+              f"**Reduktion in Prozent:** {reduction_percent:.2f} %",
+              "",
+              "Hinweis: Abweichende Paketversionen und CVE-Datenbankstaende",
+              "koennen das Vergleichsergebnis beeinflussen.",
+              "",
+          ])
+
+          # ==============================================
+          # AUSFUEHRLICHE CVE-TABELLE
+          # ==============================================
+
+          lines.extend([
               "## Detaillierte CVE-Tabelle",
               "",
               "| Severity | CVE | Paket | Installiert | Fix-Version | Status | Typ | Target | Beschreibung |",
@@ -379,6 +609,7 @@ jobs:
           ])
 
           if not rows:
+
               lines.append(
                   "| ✅ Keine Findings | - | - | - | - | - | - | - | - |"
               )
@@ -388,7 +619,17 @@ jobs:
               cve = clean(row["id"])
 
               if row["url"].startswith("https://"):
-                  url = row["url"].replace(" ", "%20").replace(")", "%29")
+
+                  url = (
+                      row["url"]
+                      .replace(" ", "%20")
+                      .replace("(", "%28")
+                      .replace(")", "%29")
+                      .replace("|", "%7C")
+                      .replace("\r", "")
+                      .replace("\n", "")
+                  )
+
                   cve = f"[{cve}]({url})"
 
               lines.append(
@@ -403,16 +644,37 @@ jobs:
                   f"| {clean(row['title'])} |"
               )
 
+          # ==============================================
+          # ERGEBNIS
+          # ==============================================
+
           lines.extend([
               "",
               "## Ergebnis",
               "",
               f"- Findings insgesamt: **{len(rows)}**",
               f"- Findings mit Fix-Version: **{sum(fixable.values())}**",
+              f"- Node-Package-Findings: **{by_type['node-pkg']}**",
+              f"- Go-Binary-Findings: **{by_type['gobinary']}**",
+              f"- Alpine-Findings: **{by_type['alpine']}**",
+              "- Runtime Validation erfolgreich.",
+              "- npm und npx wurden aus dem Runtime-Dateisystem entfernt.",
               "- Vollstaendige Reports stehen als GitHub Artifact bereit.",
-              "- Dieses Image ist ausschliesslich ein Vergleichsbuild.",
+              "- Dieses Image ist ausschliesslich ein Test-Build.",
               "",
           ])
+
+          if by_type["node-pkg"] == 0:
+
+              lines.append(
+                  "**✅ Keine Node-Package-Findings vorhanden.**"
+              )
+
+          else:
+
+              lines.append(
+                  "**⚠️ Node-Package-Findings weiterhin vorhanden.**"
+              )
 
           summary = "\n".join(lines)
 
@@ -427,12 +689,23 @@ jobs:
           # Bei sehr grossen Reports nur die Uebersicht anzeigen.
 
           if len(summary.encode("utf-8")) > 900000:
+
               summary = summary.split(
                   "## Detaillierte CVE-Tabelle", 1
               )[0]
+
               summary += (
                   "\n## Detaillierte CVE-Tabelle\n\n"
                   "Siehe vollstaendiges Artifact trivy-summary.md.\n"
+              )
+
+          if len(summary.encode("utf-8")) > 900000:
+
+              summary = (
+                  "## Trivy Vulnerability Scan\n\n"
+                  f"Findings insgesamt: **{len(rows)}**\n\n"
+                  f"Findings mit Fix-Version: **{sum(fixable.values())}**\n\n"
+                  "Vollstaendiger Bericht im Artifact trivy-summary.md.\n"
               )
 
           with open(
@@ -440,12 +713,13 @@ jobs:
               "a",
               encoding="utf-8"
           ) as output:
+
               output.write(summary + "\n")
 
           PY
 
       # ==================================================
-      # 7. REPORTS ALS ARTIFACT
+      # 9. REPORTS ALS ARTIFACT
       # ==================================================
 
       - name: Upload Trivy reports
@@ -458,7 +732,7 @@ jobs:
           retention-days: 30
 
       # ==================================================
-      # 8. HARBOR LOGIN
+      # 10. HARBOR LOGIN
       # ==================================================
 
       - name: Login to Harbor
@@ -469,8 +743,10 @@ jobs:
           set -euo pipefail
 
           if [[ -z "$HARBOR_USERNAME" || -z "$HARBOR_PASSWORD" ]]; then
+
             echo "::error::Harbor-Zugangsdaten fehlen."
             exit 1
+
           fi
 
           printf '%s' "$HARBOR_PASSWORD" | \
@@ -479,7 +755,7 @@ jobs:
               --password-stdin
 
       # ==================================================
-      # 9. PUSH NACH HARBOR
+      # 11. PUSH NACH HARBOR
       # ==================================================
 
       - name: Push image to Harbor
@@ -490,7 +766,19 @@ jobs:
 
           IMAGE_DIGEST="$(docker image inspect "$IMAGE_REF" \
             --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-            | grep -F "${IMAGE}@" | head -n 1)"
+            | awk -v prefix="${IMAGE}@" '
+                index($0, prefix) == 1 && !found {
+                  print
+                  found = 1
+                }
+              ')"
+
+          if [[ -z "$IMAGE_DIGEST" ]]; then
+
+            echo "::error::Harbor-Image-Digest konnte nicht ermittelt werden."
+            exit 1
+
+          fi
 
           {
             echo "## Harbor Publication"
@@ -501,14 +789,14 @@ jobs:
             echo "| Repository | \`${IMAGE}\` |"
             echo "| Tag | \`${IMAGE_TAG}\` |"
             echo "| Digest | \`${IMAGE_DIGEST}\` |"
-            echo "| Push | Erfolgreich |"
+            echo "| Push | ✅ Erfolgreich |"
             echo "| Deployment | Nicht durchgefuehrt |"
             echo ""
             echo "[Harbor oeffnen](https://harbor.eckert-it.de)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ==================================================
-      # 10. CLEANUP
+      # 12. CLEANUP
       # ==================================================
 
       - name: Logout from Harbor
