@@ -26,7 +26,7 @@ jobs:
 
     if: >-
       github.repository == 'Eckert-IT/wg-easy-eckert-it'
-      && github.ref == 'refs/heads/eckert-it-security'
+      && github.ref == 'refs/heads/master'
 
     runs-on: ubuntu-24.04
 
