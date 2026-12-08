@@ -1,0 +1,513 @@
+
+name: wg-easy - Build, Trivy, Harbor (Baseline)
+
+# Ausschliesslich manuell starten.
+# Kein automatischer Build bei Push, PR, Tag oder Release.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wg-easy-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HARBOR_REGISTRY: harbor.eckert-it.de
+  IMAGE: harbor.eckert-it.de/eckert-it-apps/wg-easy-eckert-it
+  PLATFORM: linux/amd64
+
+jobs:
+
+  build-scan-push:
+
+    name: Build, Trivy Scan and Harbor Push
+
+    if: >-
+      github.repository == 'Eckert-IT/wg-easy-eckert-it'
+      && github.ref == 'refs/heads/master'
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+
+      # ==================================================
+      # 1. QUELLCODE
+      # ==================================================
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # ==================================================
+      # 2. BUILD-INFORMATIONEN
+      # ==================================================
+
+      - name: Prepare build information
+        id: prepare
+        run: |
+          set -euo pipefail
+
+          test -f Dockerfile
+          test -f TRIVYVERSION
+
+          TRIVY_VERSION="$(tr -d '[:space:]' < TRIVYVERSION)"
+
+          if [[ ! "$TRIVY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Ungueltige Version in TRIVYVERSION."
+            exit 1
+          fi
+
+          SOURCE_COMMIT="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+
+          IMAGE_TAG="baseline-${SHORT_SHA}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE_REF="${IMAGE}:${IMAGE_TAG}"
+
+          REPORT_DIR="${RUNNER_TEMP}/wg-easy-trivy-reports"
+
+          mkdir -p "$REPORT_DIR"
+
+          {
+            echo "TRIVY_VERSION=$TRIVY_VERSION"
+            echo "SOURCE_COMMIT=$SOURCE_COMMIT"
+            echo "IMAGE_TAG=$IMAGE_TAG"
+            echo "IMAGE_REF=$IMAGE_REF"
+            echo "REPORT_DIR=$REPORT_DIR"
+          } >> "$GITHUB_ENV"
+
+          echo "trivy_version=$TRIVY_VERSION" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "# wg-easy - Baseline Build"
+            echo ""
+            echo "> Vergleichsbuild ohne eigene Sicherheitsanpassungen."
+            echo "> Nicht fuer den Produktivbetrieb freigegeben."
+            echo ""
+            echo "| Eigenschaft | Wert |"
+            echo "|---|---|"
+            echo "| Repository | \`${GITHUB_REPOSITORY}\` |"
+            echo "| Branch | \`${GITHUB_REF_NAME}\` |"
+            echo "| Commit | \`${SOURCE_COMMIT}\` |"
+            echo "| Image | \`${IMAGE_REF}\` |"
+            echo "| Plattform | \`${PLATFORM}\` |"
+            echo "| Trivy-Version | \`${TRIVY_VERSION}\` |"
+            echo "| Build-Cache | Deaktiviert |"
+            echo "| CVE-Sperre | Deaktiviert - Baseline |"
+            echo "| Deployment | Nein |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Image: $IMAGE_REF"
+          echo "Trivy: $TRIVY_VERSION"
+          echo "Commit: $SOURCE_COMMIT"
+
+          git log -1 --oneline
+
+      # ==================================================
+      # 3. DOCKER BUILD
+      # ==================================================
+
+      - name: Build original wg-easy image
+        run: |
+          set -euo pipefail
+
+          docker build \
+            --platform "$PLATFORM" \
+            --pull \
+            --no-cache \
+            --progress=plain \
+            --file Dockerfile \
+            --tag "$IMAGE_REF" \
+            .
+
+      - name: Inspect built image
+        run: |
+          set -euo pipefail
+
+          docker image inspect "$IMAGE_REF" \
+            > "$REPORT_DIR/image-inspect.json"
+
+          docker image ls "$IMAGE_REF"
+
+          IMAGE_ID="$(docker image inspect "$IMAGE_REF" --format '{{.Id}}')"
+          IMAGE_SIZE="$(docker image inspect "$IMAGE_REF" --format '{{.Size}}')"
+
+          {
+            echo "## Docker Build"
+            echo ""
+            echo "| Eigenschaft | Wert |"
+            echo "|---|---|"
+            echo "| Build | Erfolgreich |"
+            echo "| Image-ID | \`${IMAGE_ID}\` |"
+            echo "| Image-Groesse | $(numfmt --to=iec-i --suffix=B "$IMAGE_SIZE") |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ==================================================
+      # 4. TRIVY INSTALLIEREN
+      # ==================================================
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@e07451d2e059ed86c2870430ea286b3a9e0bf241
+        with:
+          version: ${{ steps.prepare.outputs.trivy_version }}
+          cache: false
+
+      - name: Verify Trivy version
+        run: |
+          set -euo pipefail
+
+          trivy --version
+
+          INSTALLED_VERSION="$(trivy --version | awk '$1 == "Version:" {print $2; exit}')"
+
+          if [[ "$INSTALLED_VERSION" != "${TRIVY_VERSION#v}" ]]; then
+            echo "::error::Installierte Trivy-Version stimmt nicht ueberein."
+            exit 1
+          fi
+
+      # ==================================================
+      # 5. TRIVY SCAN
+      # ==================================================
+
+      - name: Scan image with Trivy
+        id: scan
+        env:
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+
+          # Verhindert, dass eine eventuell im Repository
+          # vorhandene Trivy-Konfiguration Findings ausblendet.
+
+          cd "$RUNNER_TEMP"
+
+          trivy image \
+            --image-src docker \
+            --scanners vuln \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed=false \
+            --ignorefile /dev/null \
+            --exit-code 0 \
+            --timeout 20m \
+            --format json \
+            --output "$REPORT_DIR/trivy-report.json" \
+            "$IMAGE_REF"
+
+          # Pruefen, ob ein gueltiger Report erzeugt wurde.
+
+          test -s "$REPORT_DIR/trivy-report.json"
+
+          jq -e '
+            (.SchemaVersion != null)
+            and (.Results | type == "array")
+          ' "$REPORT_DIR/trivy-report.json" > /dev/null
+
+          # TXT-Report aus demselben Scan erzeugen.
+
+          trivy convert \
+            --scanners vuln \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed=false \
+            --ignorefile /dev/null \
+            --format table \
+            --output "$REPORT_DIR/trivy-report.txt" \
+            "$REPORT_DIR/trivy-report.json"
+
+          trivy --version > "$REPORT_DIR/trivy-version.txt"
+
+          cat "$REPORT_DIR/trivy-report.txt"
+
+      # ==================================================
+      # 6. AUSFUEHRLICHE CVE-SUMMARY
+      # ==================================================
+
+      - name: Generate vulnerability summary
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          report_dir = Path(os.environ["REPORT_DIR"])
+          report = json.loads(
+              (report_dir / "trivy-report.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          severities = [
+              "CRITICAL",
+              "HIGH",
+              "MEDIUM",
+              "LOW",
+              "UNKNOWN",
+          ]
+
+          priority = {
+              severity: index
+              for index, severity in enumerate(severities)
+          }
+
+          rows = []
+
+          for result in report.get("Results", []) or []:
+
+              target = result.get("Target", "")
+              package_type = result.get("Type", "")
+
+              for vuln in result.get("Vulnerabilities", []) or []:
+
+                  severity = vuln.get("Severity", "UNKNOWN").upper()
+
+                  if severity not in severities:
+                      severity = "UNKNOWN"
+
+                  rows.append({
+                      "target": target,
+                      "type": package_type,
+                      "severity": severity,
+                      "id": vuln.get("VulnerabilityID", ""),
+                      "package": vuln.get("PkgName", ""),
+                      "installed": vuln.get("InstalledVersion", ""),
+                      "fixed": vuln.get("FixedVersion") or "",
+                      "status": vuln.get("Status") or "",
+                      "title": vuln.get("Title") or "",
+                      "url": vuln.get("PrimaryURL") or "",
+                  })
+
+          rows.sort(
+              key=lambda r: (
+                  priority[r["severity"]],
+                  r["package"],
+                  r["id"],
+                  r["target"],
+              )
+          )
+
+          total = Counter(r["severity"] for r in rows)
+
+          fixable = Counter(
+              r["severity"]
+              for r in rows
+              if r["fixed"].strip()
+          )
+
+          by_type = Counter(r["type"] for r in rows)
+
+          icons = {
+              "CRITICAL": "🔴",
+              "HIGH": "🟠",
+              "MEDIUM": "🟡",
+              "LOW": "🔵",
+              "UNKNOWN": "⚪",
+          }
+
+          def clean(value):
+              return (
+                  str(value or "-")
+                  .replace("&", "&amp;")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace("|", "&#124;")
+                  .replace("\r", " ")
+                  .replace("\n", " ")
+              )
+
+          lines = [
+              "## Trivy Vulnerability Scan",
+              "",
+              "**Modus:** Baseline / Report only",
+              "",
+              "Schwachstellen verhindern den Harbor-Push nicht.",
+              "",
+              "| Severity | Total | Fixable | No fix version |",
+              "|---|---:|---:|---:|",
+          ]
+
+          for severity in severities:
+              lines.append(
+                  f"| {icons[severity]} {severity} "
+                  f"| {total[severity]} "
+                  f"| {fixable[severity]} "
+                  f"| {total[severity] - fixable[severity]} |"
+              )
+
+          lines.extend([
+              f"| **TOTAL** | **{len(rows)}** "
+              f"| **{sum(fixable.values())}** "
+              f"| **{len(rows) - sum(fixable.values())}** |",
+              "",
+              "Die Zahlen entsprechen einzelnen Findings.",
+              "Eine CVE kann mehrere Pakete betreffen.",
+              "",
+              "## Findings nach Pakettyp",
+              "",
+              "| Pakettyp | Findings |",
+              "|---|---:|",
+          ])
+
+          for package_type, count in by_type.most_common():
+              lines.append(
+                  f"| {clean(package_type)} | {count} |"
+              )
+
+          lines.extend([
+              "",
+              "## Detaillierte CVE-Tabelle",
+              "",
+              "| Severity | CVE | Paket | Installiert | Fix-Version | Status | Typ | Target | Beschreibung |",
+              "|---|---|---|---|---|---|---|---|---|",
+          ])
+
+          if not rows:
+              lines.append(
+                  "| ✅ Keine Findings | - | - | - | - | - | - | - | - |"
+              )
+
+          for row in rows:
+
+              cve = clean(row["id"])
+
+              if row["url"].startswith("https://"):
+                  url = row["url"].replace(" ", "%20").replace(")", "%29")
+                  cve = f"[{cve}]({url})"
+
+              lines.append(
+                  f"| {icons[row['severity']]} {row['severity']} "
+                  f"| {cve} "
+                  f"| {clean(row['package'])} "
+                  f"| {clean(row['installed'])} "
+                  f"| {clean(row['fixed'])} "
+                  f"| {clean(row['status'])} "
+                  f"| {clean(row['type'])} "
+                  f"| {clean(row['target'])} "
+                  f"| {clean(row['title'])} |"
+              )
+
+          lines.extend([
+              "",
+              "## Ergebnis",
+              "",
+              f"- Findings insgesamt: **{len(rows)}**",
+              f"- Findings mit Fix-Version: **{sum(fixable.values())}**",
+              "- Vollstaendige Reports stehen als GitHub Artifact bereit.",
+              "- Dieses Image ist ausschliesslich ein Vergleichsbuild.",
+              "",
+          ])
+
+          summary = "\n".join(lines)
+
+          # Vollstaendige Markdown-Datei als Artifact.
+
+          (report_dir / "trivy-summary.md").write_text(
+              summary,
+              encoding="utf-8"
+          )
+
+          # GitHub erlaubt maximal 1 MiB pro Step Summary.
+          # Bei sehr grossen Reports nur die Uebersicht anzeigen.
+
+          if len(summary.encode("utf-8")) > 900000:
+              summary = summary.split(
+                  "## Detaillierte CVE-Tabelle", 1
+              )[0]
+              summary += (
+                  "\n## Detaillierte CVE-Tabelle\n\n"
+                  "Siehe vollstaendiges Artifact trivy-summary.md.\n"
+              )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+              output.write(summary + "\n")
+
+          PY
+
+      # ==================================================
+      # 7. REPORTS ALS ARTIFACT
+      # ==================================================
+
+      - name: Upload Trivy reports
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wg-easy-trivy-${{ env.IMAGE_TAG }}
+          path: ${{ env.REPORT_DIR }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+      # ==================================================
+      # 8. HARBOR LOGIN
+      # ==================================================
+
+      - name: Login to Harbor
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$HARBOR_USERNAME" || -z "$HARBOR_PASSWORD" ]]; then
+            echo "::error::Harbor-Zugangsdaten fehlen."
+            exit 1
+          fi
+
+          printf '%s' "$HARBOR_PASSWORD" | \
+            docker login "$HARBOR_REGISTRY" \
+              --username "$HARBOR_USERNAME" \
+              --password-stdin
+
+      # ==================================================
+      # 9. PUSH NACH HARBOR
+      # ==================================================
+
+      - name: Push image to Harbor
+        run: |
+          set -euo pipefail
+
+          docker push "$IMAGE_REF"
+
+          IMAGE_DIGEST="$(docker image inspect "$IMAGE_REF" \
+            --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+            | grep -F "${IMAGE}@" | head -n 1)"
+
+          {
+            echo "## Harbor Publication"
+            echo ""
+            echo "| Eigenschaft | Wert |"
+            echo "|---|---|"
+            echo "| Registry | \`${HARBOR_REGISTRY}\` |"
+            echo "| Repository | \`${IMAGE}\` |"
+            echo "| Tag | \`${IMAGE_TAG}\` |"
+            echo "| Digest | \`${IMAGE_DIGEST}\` |"
+            echo "| Push | Erfolgreich |"
+            echo "| Deployment | Nicht durchgefuehrt |"
+            echo ""
+            echo "[Harbor oeffnen](https://harbor.eckert-it.de)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ==================================================
+      # 10. CLEANUP
+      # ==================================================
+
+      - name: Logout from Harbor
+        if: always()
+        run: |
+          docker logout "$HARBOR_REGISTRY" || true
